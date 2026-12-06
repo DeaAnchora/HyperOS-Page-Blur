@@ -43,6 +43,7 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
     private val upgradeGlass = ThreadLocal<Boolean>()
     @Volatile private var application: Context? = null
     @Volatile private var controllerLocked = false
+    @Volatile private var unlockGraceUntil = 0L
     private var lastOffsetLogAt = -250L
     private var wallpaperUid = -1
     @Volatile private var config = runCatching { Config.from(XSharedPreferences(MODULE, PREFS)) }
@@ -137,6 +138,19 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
                 })
             }.onFailure { Log.w(TAG, "Wallpaper keyguard hook unavailable", it) }
         }
+        abi.onCommand?.let { command ->
+            runCatching {
+                hook(command, before = unlock@{ p ->
+                    when (p.args[0]) {
+                        "android.wallpaper.keyguardgoingaway", "miui.wallpaper.unlock", "action_keyguard_going_away" -> {
+                            val s = state(p.thisObject) ?: bind(p.thisObject) ?: return@unlock
+                            allowUnlock(900L)
+                            resumeUnlockedEngine(s)
+                        }
+                    }
+                })
+            }.onFailure { Log.w(TAG, "Wallpaper unlock command hook unavailable", it) }
+        }
         // a(String,int,EngineService) is the verified install path for both initial and replacement services.
         val install = abi.method(abi.engine, "a", String::class.java, Int::class.javaPrimitiveType!!, abi.engineService)
         hook(install, before = { bind(it.thisObject, it.args[2]) }, after = {
@@ -167,6 +181,7 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
                     s.request()
                 }
             } else {
+                s.cancelUnlockFade()
                 s.scheduleIdleRelease()
             }
         })
@@ -302,24 +317,39 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
     private fun isKeyguardLocked(): Boolean =
         application?.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
 
-    private fun isLockedNow(): Boolean = isKeyguardLocked() || controllerLocked
+    private fun isLockedNow(): Boolean {
+        if (controllerLocked) return true
+        if (SystemClock.uptimeMillis() < unlockGraceUntil) return false
+        return isKeyguardLocked()
+    }
+
+    private fun allowUnlock(graceMs: Long) = synchronized(monitor) {
+        // A follow-up signal must not shorten the grace from keyguardgoingaway.
+        unlockGraceUntil = maxOf(unlockGraceUntil, SystemClock.uptimeMillis() + graceMs)
+        controllerLocked = false
+    }
 
     private fun onLockChanged(locked: Boolean) {
-        controllerLocked = locked
-        snapshot().forEach { s ->
-            guarded {
-                if (locked) s.flushForLock()
-                else {
-                    try { s.syncOffsets(spanEnabled) } finally { s.resumeFromLock() }
-                }
+        if (locked) {
+            synchronized(monitor) {
+                controllerLocked = true
+                unlockGraceUntil = 0L
             }
+        } else {
+            allowUnlock(500L)
+        }
+        snapshot().forEach { s ->
+            guarded { if (locked) s.flushForLock() else resumeUnlockedEngine(s) }
         }
     }
 
+    private fun resumeUnlockedEngine(s: DesktopRender) {
+        try { s.syncOffsets(spanEnabled) } finally { s.resumeFromLock(animate = true) }
+    }
+
     private fun resumeFromLockIfUnlocked(s: DesktopRender): Boolean {
-        if (isKeyguardLocked()) return false
-        controllerLocked = false
-        s.resumeFromLock()
+        if (isLockedNow()) return false
+        s.resumeFromLock(animate = true)
         return true
     }
 
@@ -359,7 +389,10 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
                         val old = config
                         config = Config.from(bundle)
                         snapshot().forEach { s ->
-                            if (!config.enabled) s.scheduleIdleRelease()
+                            if (!config.enabled) {
+                                s.cancelUnlockFade()
+                                s.scheduleIdleRelease()
+                            }
                             s.syncOffsets(spanEnabled)
                             if (old.enabled != config.enabled ||
                                 (old.lockPan && old.enabled) != (config.lockPan && config.enabled)) s.rebuildCrop()

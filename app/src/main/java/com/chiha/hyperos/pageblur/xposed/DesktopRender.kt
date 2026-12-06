@@ -4,9 +4,12 @@ import android.os.Handler
 import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.util.Log
+import android.view.Choreographer
 import com.chiha.hyperos.pageblur.Config
 import com.chiha.hyperos.pageblur.RenderTarget
 import com.chiha.hyperos.pageblur.TAG
+import com.chiha.hyperos.pageblur.UNLOCK_FADE_DURATION_MS
+import com.chiha.hyperos.pageblur.blendUnlockTarget
 import com.chiha.hyperos.pageblur.renderTarget
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -35,13 +38,64 @@ internal class DesktopRender(
     private val pendingRefresh = AtomicBoolean()
     private val pendingRetry = AtomicBoolean()
     private val pendingCrop = AtomicBoolean()
+    // Lock/visibility signals and the OEM GL worker share this transition state.
+    private val unlockLock = Any()
+    @Volatile private var unlockFade: UnlockFade? = null
+    private var needsUnlockFade = false
+    private val pendingUnlockFrame = AtomicBoolean()
     private var optedInOffsets = false
     @Volatile private var lastRequestTime = 0L
     @Volatile private var lastDebugAt = 0L
 
     companion object {
+        private const val UNLOCK_EXPIRY_MS = 1500L
+        private val CLEAR = RenderTarget(0f, 1f)
         val internalWrite = ThreadLocal<Boolean>()
         val frame = ThreadLocal<Frame>()
+    }
+
+    private inner class UnlockFade(val from: RenderTarget, val armedAt: Long) {
+        val durationMs = UNLOCK_FADE_DURATION_MS
+        var startedAt = 0L
+        var choreographer: Choreographer? = null
+        val expiry = Runnable { expire() }
+
+        private fun expire() {
+            val expired = synchronized(unlockLock) {
+                if (unlockFade !== this) return@synchronized false
+                val expiresAt = (if (startedAt == 0L) armedAt else startedAt) + UNLOCK_EXPIRY_MS
+                if (SystemClock.uptimeMillis() < expiresAt) {
+                    main.postAtTime(expiry, expiresAt)
+                    false
+                } else {
+                    cancelUnlockFadeLocked()
+                    true
+                }
+            }
+            if (expired) {
+                if (owner.isVisible) request() else scheduleIdleRelease()
+            }
+        }
+        val callback = Choreographer.FrameCallback {
+            val active = synchronized(unlockLock) {
+                if (unlockFade !== this) false else {
+                    choreographer = null
+                    pendingUnlockFrame.set(false)
+                    canPumpUnlock()
+                }
+            }
+            if (active) request()
+        }
+        val postCallback = Runnable {
+            synchronized(unlockLock) {
+                if (unlockFade !== this) return@synchronized
+                if (canPumpUnlock()) {
+                    Choreographer.getInstance().also { choreographer = it }.postFrameCallback(callback)
+                } else {
+                    pendingUnlockFrame.set(false)
+                }
+            }
+        }
     }
 
     class Pass(val animator: Any, val glass: Any, radius: Float, shadow: Float) {
@@ -68,7 +122,8 @@ internal class DesktopRender(
         (owner.surfaceHolder.surface?.isValid == true).also { if (it) hasSurface = true }
 
     fun shouldKeepEglWarm(): Boolean =
-        alive && config().enabled && owner.isVisible && !locked() && !lockClearing && surfaceReady()
+        alive && config().enabled && (unlockFade != null || owner.isVisible) &&
+            !lockClearing && !locked() && surfaceReady()
 
     fun scheduleIdleRelease(delayMs: Long = 1000L) {
         if (!alive) return
@@ -78,11 +133,16 @@ internal class DesktopRender(
     }
 
     fun flushForLock() {
-        lockClearing = true
-        invalidateFrame()
+        synchronized(unlockLock) {
+            lockClearing = true
+            cancelUnlockFadeLocked()
+            needsUnlockFade = true
+            pendingRefresh.set(false) // A pre-lock request must not throttle the first unlock frame.
+            invalidateFrame()
+        }
         try {
             val p = pass
-            if (alive && surfaceReady() && p != null && differs(p.lastFrame, target(p))) {
+            if (alive && surfaceReady() && p != null && differs(p.lastFrame, computeBaseTarget(p))) {
                 // Bypass normal redraw gating/coalescing to clear the shared lockscreen buffer.
                 worker.post {
                     try {
@@ -97,15 +157,50 @@ internal class DesktopRender(
         }
     }
 
-    fun resumeFromLock() {
-        lockClearing = false
-        invalidateFrame()
+    fun resumeFromLock(animate: Boolean = true) {
+        synchronized(unlockLock) {
+            if (!alive || locked()) return
+            lockClearing = false
+            if (unlockFade == null) {
+                if (animate && needsUnlockFade && config().enabled) {
+                    val fade = UnlockFade(pass?.lastFrame ?: CLEAR, SystemClock.uptimeMillis())
+                    unlockFade = fade
+                    // Bound the lifetime even if the native engine declines every redraw.
+                    main.postAtTime(fade.expiry, fade.armedAt + UNLOCK_EXPIRY_MS)
+                }
+                needsUnlockFade = false
+                invalidateFrame()
+            }
+        }
         request()
+    }
+
+    fun cancelUnlockFade() = synchronized(unlockLock) { cancelUnlockFadeLocked() }
+
+    private fun cancelUnlockFadeLocked() {
+        val fade = unlockFade ?: return
+        unlockFade = null
+        pendingUnlockFrame.set(false)
+        main.removeCallbacks(fade.expiry)
+        main.removeCallbacks(fade.postCallback)
+        fade.choreographer?.removeFrameCallback(fade.callback)
+        fade.choreographer = null
+    }
+
+    private fun canPumpUnlock(): Boolean =
+        alive && config().enabled && surfaceReady() && owner.isVisible && !lockClearing && !locked()
+
+    private fun scheduleUnlockFrame() = synchronized(unlockLock) {
+        val fade = unlockFade ?: return@synchronized
+        if (canPumpUnlock() && pendingUnlockFrame.compareAndSet(false, true) && !main.post(fade.postCallback)) {
+            pendingUnlockFrame.set(false)
+        }
     }
 
     fun surface(available: Boolean) {
         hasSurface = available
         if (!available) {
+            cancelUnlockFade()
             pass = null
             pendingRefresh.set(false)
         }
@@ -153,14 +248,39 @@ internal class DesktopRender(
         }) pendingCrop.set(false)
     }
 
-    private fun target(p: Pass): RenderTarget {
-        val cfg = config()
+    private fun computeBaseTarget(p: Pass, cfg: Config = config(), blocked: Boolean = lockClearing || locked()): RenderTarget {
         val synth = syntheticGlass()
-        if (!cfg.enabled) return if (synth) RenderTarget(0f, 1f) else p.native()
-        if (lockClearing || locked()) return if (synth) RenderTarget(0f, 1f) else p.native()
-        if (!owner.isVisible && !synth) return p.native()
+        if (!cfg.enabled) return if (synth) CLEAR else p.native()
+        if (lockClearing) return CLEAR
+        if (blocked) return if (synth) CLEAR else p.native()
+        if (!owner.isVisible && !synth && unlockFade == null) return p.native()
         val baseRadius = if (synth) 76f else p.nativeRadius
         return renderTarget(cfg, page, baseRadius, p.nativeShadow, detectedPages)
+    }
+
+    private fun frameTarget(p: Pass): RenderTarget {
+        val cfg = config()
+        val blocked = lockClearing || locked()
+        val base = computeBaseTarget(p, cfg, blocked)
+        if (blocked || !cfg.enabled || unlockFade == null) return base
+        return synchronized(unlockLock) {
+            val fade = unlockFade ?: return@synchronized base
+            val now = SystemClock.uptimeMillis()
+            val bothClear = base.radius < 1f && fade.from.radius < 1f
+            val expiredBeforeStart = fade.startedAt == 0L && now - fade.armedAt >= UNLOCK_EXPIRY_MS
+            if (bothClear || expiredBeforeStart) {
+                cancelUnlockFadeLocked()
+                return@synchronized base
+            }
+            // Only a real renderer frame can start the clock, after native EGL setup.
+            if (fade.startedAt == 0L) fade.startedAt = now
+            val elapsed = (now - fade.startedAt).coerceAtLeast(0L)
+            if (elapsed >= fade.durationMs) {
+                cancelUnlockFadeLocked()
+                return@synchronized base
+            }
+            blendUnlockTarget(fade.from, base, elapsed, fade.durationMs)
+        }
     }
 
     private fun differs(a: RenderTarget?, b: RenderTarget): Boolean = a == null ||
@@ -171,8 +291,8 @@ internal class DesktopRender(
     private fun request(retryIfPending: Boolean) {
         val p = pass ?: return
         if (!alive || !surfaceReady() || !owner.isVisible || lockClearing || locked()) return
-        val desired = target(p)
-        if (!differs(p.lastFrame, desired)) return
+        if (pendingUnlockFrame.get()) return // A queued VSync will request the newest page target.
+        if (unlockFade == null && !differs(p.lastFrame, computeBaseTarget(p))) return
         if (pendingRefresh.get()) {
             // Native U() can decline to draw while switching engines. Keep one retry for
             // a coalesced update (e.g. settings/unlock) even if no further offsets arrive.
@@ -195,11 +315,14 @@ internal class DesktopRender(
                     pendingRefresh.set(false)
                     return@post
                 }
-                val latest = target(current)
-                if (!differs(current.lastFrame, latest)) { pendingRefresh.set(false); return@post }
+                val latest = computeBaseTarget(current)
+                if (unlockFade == null && !differs(current.lastFrame, latest)) {
+                    pendingRefresh.set(false)
+                    return@post
+                }
                 if (config().debug && SystemClock.uptimeMillis() - lastDebugAt >= 300L) {
                     lastDebugAt = SystemClock.uptimeMillis()
-                    Log.d(TAG, "Request redraw: page=$page radius=${latest.radius} shadow=${latest.shadow}")
+                    Log.d(TAG, "Request redraw: page=$page baseRadius=${latest.radius} baseShadow=${latest.shadow}")
                 }
                 abi.refresh.invoke(current.animator)
             } catch (e: Exception) {
@@ -214,7 +337,7 @@ internal class DesktopRender(
         if (!alive || !surfaceReady() || frame.get() != null) return null
         p.io.lock()
         return try {
-            Frame(this, p, p.native(), target(p)).also { frame.set(it) }
+            Frame(this, p, p.native(), frameTarget(p)).also { frame.set(it) }
         } catch (e: Throwable) {
             p.io.unlock()
             throw e
@@ -261,8 +384,11 @@ internal class DesktopRender(
                 pass.io.unlock()
                 pass.lastFrame = drawn
                 state.pendingRefresh.set(false)
-                // If an offset arrived during this draw, request a single follow-up using the newest snapshot.
-                if (began && state.pass === pass) state.request()
+                if (began && state.pass === pass) {
+                    if (state.unlockFade != null) state.scheduleUnlockFrame()
+                    // An offset may have arrived during a non-animated draw.
+                    else state.request()
+                }
             }
         }
     }

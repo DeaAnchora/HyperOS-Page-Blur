@@ -2,6 +2,7 @@ package com.chiha.hyperos.pageblur.xposed
 
 import android.app.WallpaperManager.FLAG_SYSTEM
 import android.content.Context
+import android.os.Bundle
 import android.os.Handler
 import android.view.SurfaceHolder
 import java.lang.reflect.Field
@@ -32,6 +33,14 @@ internal class WallpaperAbi(private val loader: ClassLoader) {
         Float::class.javaPrimitiveType!!, Float::class.javaPrimitiveType!!,
         Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!)
     val offsets = method(engine, "onOffsetsChanged", *offsetsTypes)
+    // Verified on UniversalWallpaper$UniversalEngine (RE_REPORT.md, 0x2026ac).
+    val onCommand: Method? = runCatching {
+        val int = Int::class.javaPrimitiveType!!
+        method(engine, "onCommand", String::class.java, int, int, int, Bundle::class.java,
+            Boolean::class.javaPrimitiveType!!).also {
+            check(it.returnType == Bundle::class.java && !Modifier.isStatic(it.modifiers))
+        }
+    }.getOrNull()
     val makeAnimator = method(renderer, "getAnimatorProgram", Context::class.java)
     val draw = method(glass, "commonDraw", Boolean::class.javaPrimitiveType!!,
         Int::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!)
