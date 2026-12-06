@@ -7,17 +7,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
-import android.content.res.Configuration
-import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
-import android.view.WindowInsets
-import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -91,40 +86,20 @@ class MainActivity : Activity() {
         cfg = Config.from(prefs)
         cfg.write(prefs)
 
-        val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        ui = UiStyle(this, night)
-        // Target 35 is edge-to-edge by default on Android 15; opt in on Android 14 too.
-        if (Build.VERSION.SDK_INT < 35) {
-            @Suppress("DEPRECATION")
-            window.setDecorFitsSystemWindows(false)
-        }
-        val scroll = ScrollView(this).apply {
+        ui = UiStyle(this)
+        root = column().apply { setPadding(dp(16), dp(18), dp(16), dp(26)) }
+        setHyperContent(ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            setBackgroundColor(ui.canvas)
-        }
-        root = column().apply { setPadding(dp(16), dp(18), dp(16), dp(26)) }
-        scroll.addView(root)
-        scroll.setOnApplyWindowInsetsListener { view, insets ->
-            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-            insets
-        }
-        setContentView(scroll)
-        scroll.requestApplyInsets()
-        window.decorView.post {
-            runCatching {
-                val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                window.insetsController?.setSystemBarsAppearance(if (night) 0 else lightBars, lightBars)
-            }
-        }
+            addView(root)
+        }, ui)
 
         buildHeader()
         buildLiveCard()
         buildPagesCard()
         buildVisualCard()
         buildMaintenanceCard()
+        root.stack(ui.disclosureRow("关于与开源", "GitHub @DeaAnchora", standalone = true, click = ::openAbout), 14)
         root.stack(ui.text("仅需在 LSPosed 中勾选「小米壁纸」· 无需常驻后台", 11, ui.secondary).apply {
             gravity = Gravity.CENTER
         }, 20)
@@ -136,10 +111,21 @@ class MainActivity : Activity() {
     private fun buildHeader() {
         val titles = column().apply {
             stack(ui.text("桌面分页模糊", 26, bold = true).heading())
-            stack(ui.text("HyperOS Page Blur · v1.3", 13, ui.muted), 5)
+            stack(ui.text("HyperOS Page Blur · v${appVersion().name}", 13, ui.muted), 5)
         }
         hookBadge = ui.button("检测中", size = 12, side = 10) { send(ACTION_PING, true) }
-        root.stack(split(titles, hookBadge).apply { setPadding(dp(3), 0, dp(3), dp(4)) })
+        val actions = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(hookBadge, lp())
+            addView(NavIconButton(ui, NavIcon.INFO, "关于", ::openAbout), lp(dp(40), dp(40)).apply {
+                marginStart = dp(8)
+            })
+        }
+        root.stack(split(titles, actions).apply { setPadding(dp(3), 0, dp(3), dp(4)) })
+    }
+
+    private fun openAbout() {
+        startActivity(Intent(this, AboutActivity::class.java))
     }
 
     private fun buildLiveCard() = card {

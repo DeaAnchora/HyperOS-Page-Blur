@@ -2,8 +2,10 @@ package com.chiha.hyperos.pageblur.ui
 
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
+import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -17,8 +19,11 @@ import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
@@ -26,7 +31,9 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 
-internal class UiStyle(val context: Context, val dark: Boolean) {
+internal class UiStyle(val context: Context) {
+    val dark = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+
     private fun tone(light: String, night: String) = Color.parseColor(if (dark) night else light)
 
     val canvas = tone("#F4F6FA", "#0D1017")
@@ -110,6 +117,119 @@ internal class UiStyle(val context: Context, val dark: Boolean) {
         setPadding(dp(side), dp(8), dp(side), dp(8))
         setOnClickListener { click() }
     }
+}
+
+internal fun Activity.setHyperContent(content: View, ui: UiStyle) {
+    // Target 35 is edge-to-edge by default on Android 15; opt in on Android 14 too.
+    if (Build.VERSION.SDK_INT < 35) {
+        @Suppress("DEPRECATION")
+        window.setDecorFitsSystemWindows(false)
+    }
+    content.setBackgroundColor(ui.canvas)
+    content.setOnApplyWindowInsetsListener { view, insets ->
+        val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+        insets
+    }
+    setContentView(content)
+    content.requestApplyInsets()
+    window.decorView.post {
+        runCatching {
+            val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (ui.dark) 0 else lightBars, lightBars)
+        }
+    }
+}
+
+internal data class AppVersion(val name: String, val code: Long?)
+
+internal fun Context.appVersion(): AppVersion {
+    @Suppress("DEPRECATION")
+    val info = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+    return AppVersion(info?.versionName?.takeIf { it.isNotBlank() } ?: "1.3", info?.longVersionCode)
+}
+
+internal enum class NavIcon { BACK, INFO }
+
+internal class NavIconButton(
+    private val ui: UiStyle,
+    private val icon: NavIcon,
+    label: String,
+    click: () -> Unit,
+) : View(ui.context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = if (icon == NavIcon.BACK) ui.primary else ui.secondary
+        strokeWidth = 1.8f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val arrow = Path().apply {
+        moveTo(11f, 6f)
+        lineTo(5f, 12f)
+        lineTo(11f, 18f)
+        moveTo(5f, 12f)
+        lineTo(19f, 12f)
+    }
+
+    init {
+        background = ui.ripple(ui.inner, 24, ink = paint.color)
+        contentDescription = label
+        isFocusable = true
+        setOnClickListener { click() }
+    }
+
+    override fun getAccessibilityClassName() = Button::class.java.name
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val scale = ui.px(if (icon == NavIcon.BACK) 24f else 20f) / 24f
+        canvas.save()
+        canvas.translate(width / 2f, height / 2f)
+        canvas.scale(if (icon == NavIcon.BACK && layoutDirection == LAYOUT_DIRECTION_RTL) -scale else scale, scale)
+        canvas.translate(-12f, -12f)
+        when (icon) {
+            NavIcon.BACK -> {
+                paint.style = Paint.Style.STROKE
+                canvas.drawPath(arrow, paint)
+            }
+            NavIcon.INFO -> {
+                paint.style = Paint.Style.FILL
+                canvas.drawCircle(12f, 6.5f, 1.4f, paint)
+                paint.strokeWidth = 2.2f
+                canvas.drawLine(12f, 11f, 12f, 17.5f, paint)
+            }
+        }
+        canvas.restore()
+    }
+}
+
+internal fun UiStyle.disclosureRow(
+    title: String,
+    subtitle: String,
+    standalone: Boolean = false,
+    click: () -> Unit,
+) = object : LinearLayout(context) {
+    override fun getAccessibilityClassName() = Button::class.java.name
+}.apply {
+    gravity = Gravity.CENTER_VERTICAL
+    minimumHeight = dp(48)
+    background = if (standalone) ripple(card, 22, stroke) else ripple(Color.TRANSPARENT, 0)
+    setPadding(dp(16), dp(13), dp(16), dp(13))
+    val labels = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        addView(text(title, 15, bold = true))
+        addView(text(subtitle, 13, secondary), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+    }
+    addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+    addView(text("›", 22, muted).apply {
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        if (resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) scaleX = -1f
+    }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12) })
+    contentDescription = "$title，$subtitle"
+    isFocusable = true
+    setOnClickListener { click() }
 }
 
 internal class HyperSwitch(
