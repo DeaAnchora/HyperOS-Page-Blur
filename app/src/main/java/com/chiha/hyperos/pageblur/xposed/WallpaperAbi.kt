@@ -65,6 +65,18 @@ internal class WallpaperAbi(private val loader: ClassLoader) {
     val effectType = method(animatorBase, "getEffectType")
     private val suppressOffsets = method(build, "e")
     val getEffect = method(system, "i", Int::class.javaPrimitiveType!!)
+    val setScrollSpan: Method? = runCatching {
+        method(system, "y", Int::class.javaPrimitiveType!!).also {
+            check(Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE)
+        }
+    }.getOrNull()
+    val desktopHandleEffect = desktopReplacement("d")
+    val desktopHandleUpdate = desktopReplacement("e")
+    private fun desktopReplacement(name: String): Method? = runCatching {
+        method(desktop, name, Int::class.javaPrimitiveType!!, String::class.java).also {
+            check(!Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE)
+        }
+    }.getOrNull()
     private val shaderLookup by lazy {
         runCatching {
             val service = type("server.MiuiWallpaperManagerService")

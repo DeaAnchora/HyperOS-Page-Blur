@@ -51,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var removePage: Button
     private lateinit var addPage: Button
     private lateinit var syncPages: Button
+    private lateinit var keepSpanSwitch: HyperSwitch
     private val pageRows = mutableListOf<LinearLayout>()
     private val pageTiles = mutableListOf<PagePreviewCard>()
     private var detectedPages = 0
@@ -62,6 +63,13 @@ class MainActivity : Activity() {
     private var cfg = Config()
     private var runId = 0L
     private var resumed = false
+    private var syncedThisResume = false
+    private var restarting = false
+    private val firstRestartProbe = Runnable { if (resumed) send(ACTION_PING, quietFailure = true) }
+    private val finalRestartProbe = Runnable {
+        restarting = false
+        if (resumed) send(ACTION_PING)
+    }
     private var hasChanges = false
     private var shared = false
     private val random = SecureRandom()
@@ -72,7 +80,7 @@ class MainActivity : Activity() {
         override fun run() {
             if (!resumed) return
             refreshSystemStatus()
-            if (!hasChanges) send(ACTION_PING)
+            if (!hasChanges && !restarting) send(ACTION_PING)
             main.postDelayed(this, 2500L)
         }
     }
@@ -224,10 +232,14 @@ class MainActivity : Activity() {
 
     private fun buildMaintenanceCard() = card {
         stack(split(sectionTitle("系统信号与维护"), ui.pill("需要 Root", ui.warnSoft, ui.warnText)))
+        val title = "保持滑动信号防重置"
+        val summary = "换新壁纸或重启时自动防系统关闭滑动信号"
+        keepSpanSwitch = HyperSwitch(ui, cfg.keepSpan, "$title，$summary") { change(cfg.copy(keepSpan = it)) }
+        stack(settingRow(title, summary, 15, keepSpanSwitch), 8)
         stack(equalRow(
-            ui.button("开启滑动信号", ui.accent, ui.primaryButtonText) { rootCommand("settings --user current put secure $SPAN 1") },
-            ui.button("关闭滑动信号", ui.inner, ui.primary) { rootCommand("settings --user current put secure $SPAN 0") },
-        ), 13)
+            ui.button("开启滑动信号", ui.accent, ui.primaryButtonText) { setSpan(true) },
+            ui.button("关闭滑动信号", ui.inner, ui.primary) { setSpan(false) },
+        ), 10)
         stack(ui.button("重启小米壁纸生效", ui.accentSoft, ui.accentText, ui.stroke) { confirmRestart() }, 10)
         commandStatus = note("仅在点击上方按钮时按需申请 su 权限").apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -235,32 +247,66 @@ class MainActivity : Activity() {
         stack(commandStatus, 10)
     }
 
+    private fun setSpan(enabled: Boolean) {
+        change(cfg.copy(keepSpan = enabled), immediately = true)
+        if (enabled) rootCommand("settings --user current put secure $SPAN 1")
+        else main.postDelayed({
+            if (!isDestroyed && !cfg.keepSpan) rootCommand("settings --user current put secure $SPAN 0")
+        }, 120L)
+    }
+
     private fun confirmRestart() {
         val theme = if (ui.dark) android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert
         AlertDialog.Builder(this, theme).setTitle("重启小米壁纸进程？")
             .setMessage("这会暂时停止当前壁纸服务。若系统未自动重新绑定，请回桌面或重新应用壁纸。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("重启") { _, _ -> rootCommand("am force-stop $WALLPAPER") }
+            .setPositiveButton("重启") { _, _ -> rootCommand("am force-stop $WALLPAPER", ::probeAfterRestart) }
             .show().apply {
                 getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ui.accentText)
                 getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(ui.accentText)
             }
     }
 
-    override fun onResume() { super.onResume(); resumed = true; main.post(poll) }
+    private fun probeAfterRestart() {
+        runId++ // Ignore receipts from the process we just stopped.
+        awaitingManualPing = false
+        syncedThisResume = false
+        restarting = true
+        setHookStatus(HookState.CHECKING, "等待小米壁纸重新连接…")
+        main.removeCallbacks(firstRestartProbe)
+        main.removeCallbacks(finalRestartProbe)
+        main.postDelayed(firstRestartProbe, 1200L)
+        main.postDelayed(finalRestartProbe, 2800L)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        syncedThisResume = false
+        main.post(poll)
+    }
     override fun onPause() { resumed = false; main.removeCallbacks(poll); super.onPause() }
     override fun onDestroy() { main.removeCallbacksAndMessages(null); super.onDestroy() }
 
-    private fun change(next: Config) {
-        if (next == cfg) return
-        val pagesChanged = cfg.pageBlurStates != next.pageBlurStates
-        cfg = next
-        if (pagesChanged) renderPageSettings()
-        next.write(prefs)
-        if (!hasChanges) { hasChanges = true; main.postDelayed(delivery, 65L) }
+    private fun change(next: Config, immediately: Boolean = false) {
+        if (next != cfg) {
+            val pagesChanged = cfg.pageBlurStates != next.pageBlurStates
+            cfg = next
+            keepSpanSwitch.setChecked(cfg.keepSpan)
+            if (pagesChanged) renderPageSettings()
+            next.write(prefs)
+        } else if (!immediately) return
+        if (immediately) {
+            main.removeCallbacks(delivery)
+            hasChanges = false
+            send(ACTION_SETTINGS_CHANGED)
+        } else if (!hasChanges) {
+            hasChanges = true
+            main.postDelayed(delivery, 65L)
+        }
     }
 
-    private fun send(action: String, manual: Boolean = false) {
+    private fun send(action: String, manual: Boolean = false, quietFailure: Boolean = false) {
         val seq = ++runId
         val nonce = random.nextLong()
         if (manual) {
@@ -276,37 +322,51 @@ class MainActivity : Activity() {
                 if (seq != runId || isDestroyed) return
                 val data = getResultExtras(false)
                 if (resultCode != ACK || data?.getLong("nonce") != nonce) {
-                    disconnect("壁纸端未回执，请检查 LSPosed 是否已勾选「小米壁纸」。")
+                    syncedThisResume = false
+                    if (!quietFailure && !restarting) disconnect("壁纸端未回执，请检查 LSPosed 是否已勾选「小米壁纸」。")
                     return
                 }
                 val page = data.getFloat("page", Float.NaN)
                 val radius = data.getFloat("radius", Float.NaN)
                 updatePageReport(data.getInt("detectedPages"), page, radius)
-                refreshSystemStatus(data.getInt("systemEffect", -1).takeIf { it >= 0 })
+                refreshSystemStatus(data.getInt("systemEffect", -1).takeIf { it >= 0 },
+                    data.getBoolean("span").takeIf { data.containsKey("span") })
                 awaitingManualPing = false
                 val engine = data.getString("engine", "未知引擎").substringAfter("DesktopEngine / ")
+                val shaderId = data.getInt("shaderId", -1)
                 val mode = when {
+                    shaderId > 0 -> "当前壁纸含系统着色器特效（shaderId=$shaderId），暂不支持接管"
+                    systemEffect >= 0 && systemEffect != 0 && systemEffect != 3 ->
+                        "当前壁纸使用了系统特效（效果 $systemEffect），切换为普通壁纸即可生效"
+                    !cfg.enabled -> "分页模糊已关闭"
                     data.getBoolean("synthetic") && data.getBoolean("type3") -> "自动接管 Type 3"
                     data.getBoolean("type3") -> "系统原生 Type 3"
-                    systemEffect > 0 -> "未绑定 Type 3（系统效果 $systemEffect）"
                     else -> "未绑定 Type 3"
                 }
                 val status = buildString {
                     append(engine).append(" · ").append(mode)
                     if (data.getBoolean("locked")) append(" · 设备已锁屏")
+                    if (data.containsKey("configLoaded") && !data.getBoolean("configLoaded")) append("\n壁纸端尚未载入用户配置。")
+                    else if (data.containsKey("keepSpan") && data.getBoolean("keepSpan") != cfg.keepSpan) append("\n壁纸端滑动信号保持设置尚未同步。")
                     data.getString("error")?.let { append("\n最近异常：").append(it) }
                 }
                 setHookStatus(HookState.CONNECTED, status)
+                val configMissing = data.containsKey("configLoaded") && !data.getBoolean("configLoaded")
+                if (action == ACTION_PING && resumed && (!syncedThisResume || configMissing)) {
+                    syncedThisResume = true
+                    send(ACTION_SETTINGS_CHANGED)
+                }
             }
         }
         try {
             val opts = BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle()
             sendOrderedBroadcast(intent, null, opts, result, main, 0, null, null)
         } catch (e: Exception) {
-            disconnect("无法发送检测信号：${e.message}")
+            syncedThisResume = false
+            if (!quietFailure && !restarting) disconnect("无法发送检测信号：${e.message}")
         }
         main.postDelayed({
-            if (seq == runId && !isDestroyed && awaitingManualPing) disconnect("壁纸端响应超时，请点按状态徽章重试。")
+            if (seq == runId && !isDestroyed && !restarting && awaitingManualPing) disconnect("壁纸端响应超时，请点按状态徽章重试。")
         }, 2250L)
     }
 
@@ -333,6 +393,7 @@ class MainActivity : Activity() {
     private data class Badge(val label: String, val dot: Int, val fill: Int, val ink: Int)
 
     private fun disconnect(message: String) {
+        syncedThisResume = false
         awaitingManualPing = false
         updatePageReport(0, Float.NaN, Float.NaN)
         setHookStatus(HookState.DISCONNECTED, message)
@@ -367,9 +428,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshSystemStatus(reportedEffect: Int? = null) {
+    private fun refreshSystemStatus(reportedEffect: Int? = null, reportedSpan: Boolean? = null) {
         systemEffect = reportedEffect ?: runCatching { Settings.Secure.getInt(contentResolver, EFFECT, 0) }.getOrDefault(-1)
-        val span = runCatching { Settings.Secure.getInt(contentResolver, SPAN, 0) }.getOrDefault(-1)
+        val span = reportedSpan?.let { if (it) 1 else 0 }
+            ?: runCatching { Settings.Secure.getInt(contentResolver, SPAN, 0) }.getOrDefault(-1)
         when (span) {
             1 -> spanMetric.bind("已开启", "span 1", ui.okText)
             0 -> spanMetric.bind("未开启", "span 0", ui.warnText)
@@ -377,7 +439,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun rootCommand(command: String) {
+    private fun rootCommand(command: String, onSuccess: (() -> Unit)? = null) {
         commandStatus.setTextColor(ui.secondary)
         commandStatus.text = "等待 Root 授权…"
         thread(name = "PageBlurRoot") {
@@ -398,7 +460,8 @@ class MainActivity : Activity() {
                     commandStatus.setTextColor(if (result.first) ui.okText else ui.errorText)
                     commandStatus.text = result.second
                     refreshSystemStatus()
-                    send(ACTION_PING)
+                    if (result.first && onSuccess != null) onSuccess()
+                    else if (resumed && !restarting) send(ACTION_PING)
                 }
             }
         }
@@ -425,12 +488,15 @@ class MainActivity : Activity() {
         return Metric(tile, value, sub, ui.primary)
     }
 
-    private fun setting(title: String, summary: String, initial: Boolean, titleSize: Int = 15, change: (Boolean) -> Unit): View {
+    private fun setting(title: String, summary: String, initial: Boolean, titleSize: Int = 15, change: (Boolean) -> Unit): View =
+        settingRow(title, summary, titleSize, HyperSwitch(ui, initial, "$title，$summary", change))
+
+    private fun settingRow(title: String, summary: String, titleSize: Int, switch: HyperSwitch): View {
         val labels = column().apply {
             stack(ui.text(title, titleSize, bold = true))
             stack(note(summary), 4)
         }
-        return split(labels, HyperSwitch(ui, initial, "$title，$summary", change)).apply {
+        return split(labels, switch).apply {
             labels.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
     }

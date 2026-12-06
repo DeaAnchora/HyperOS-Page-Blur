@@ -44,6 +44,7 @@ internal class DesktopRender(
     private var needsUnlockFade = false
     private val pendingUnlockFrame = AtomicBoolean()
     private var optedInOffsets = false
+    var lastType3HealAt: Long? = null // Main thread only.
     @Volatile private var lastRequestTime = 0L
     @Volatile private var lastDebugAt = 0L
 
@@ -220,11 +221,11 @@ internal class DesktopRender(
         return true
     }
 
-    fun syncOffsets(span: Boolean) {
+    @Synchronized fun syncOffsets(span: Boolean, force: Boolean = false) {
         if (!alive || abi.implOf(owner) !== impl) return
         if (!span && page != null) { page = null; request() }
         val want = span && config().enabled
-        if (want == optedInOffsets) return
+        if (!force && want == optedInOffsets) return
         owner.setOffsetNotificationsEnabled(want || !abi.nativeSuppressesOffsets())
         optedInOffsets = want
         if (config().debug) Log.d(TAG, "Desktop offset notifications: opted in=$want, span=$span")
@@ -235,9 +236,9 @@ internal class DesktopRender(
         return alive && settings.enabled && settings.lockPan && abi.rendererPanCandidate()
     }
 
-    fun rebuildCrop() {
-        if (!alive || !surfaceReady() || !pendingCrop.compareAndSet(false, true)) return
-        if (!main.post {
+    fun rebuildCrop(): Boolean {
+        if (!alive || !surfaceReady() || abi.implOf(owner) !== impl || !pendingCrop.compareAndSet(false, true)) return false
+        val queued = main.post {
             try {
                 if (!alive || !surfaceReady() || abi.implOf(owner) !== impl) return@post
                 val source = abi.imageSource.get(impl) as? String ?: return@post
@@ -245,7 +246,9 @@ internal class DesktopRender(
                 abi.updateImage.invoke(impl, source, android.app.WallpaperManager.FLAG_SYSTEM)
             } catch (e: Exception) { Log.w(TAG, "Could not refresh desktop crop; restart wallpaper to apply", e) }
             finally { pendingCrop.set(false) }
-        }) pendingCrop.set(false)
+        }
+        if (!queued) pendingCrop.set(false)
+        return queued
     }
 
     private fun computeBaseTarget(p: Pass, cfg: Config = config(), blocked: Boolean = lockClearing || locked()): RenderTarget {

@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.UserManager
 import android.provider.Settings
 import android.service.wallpaper.WallpaperService
 import android.util.Log
@@ -46,9 +47,12 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
     @Volatile private var unlockGraceUntil = 0L
     private var lastOffsetLogAt = -250L
     private var wallpaperUid = -1
-    @Volatile private var config = runCatching { Config.from(XSharedPreferences(MODULE, PREFS)) }
-        .onFailure { Log.w(TAG, "Shared preferences not available; waiting for settings delivery", it) }
-        .getOrDefault(Config())
+    @Volatile private var config = Config()
+    private var registered = false
+    @Volatile private var hasLoadedUserConfig = false
+    @Volatile private var userUnlocked = false
+    private var sharedPrefs: XSharedPreferences? = null
+    private val spanRestoreBudget = SpanRestoreBudget()
     @Volatile private var lastError: String? = null
     @Volatile private var spanEnabled = false
 
@@ -57,7 +61,10 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
             bindLifecycle()
             bindPan()
             bindRender()
-            hook(abi.method(abi.app, "onCreate"), after = { register(it.thisObject as Context) })
+            hook(abi.method(abi.app, "onCreate"), before = {
+                val context = it.thisObject as Context
+                application = context.applicationContext ?: context
+            }, after = { if (!it.hasThrowable()) register(it.thisObject as Context) })
         } catch (failure: Throwable) {
             hooks.asReversed().forEach { it.unhook() }
             throw failure
@@ -96,9 +103,18 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
 
     private fun state(owner: Any): DesktopRender? = synchronized(monitor) { states[owner] }
     private fun snapshot(): List<DesktopRender> = synchronized(monitor) { states.values.toList() }
-    private fun byRenderer(renderer: Any) = synchronized(monitor) { states.values.singleOrNull { it.renderer === renderer } }
-    private fun byImpl(impl: Any) = synchronized(monitor) { states.values.singleOrNull { it.impl === impl } }
-    private fun byGlass(glass: Any) = synchronized(monitor) { states.values.singleOrNull { it.pass?.glass === glass }?.pass }
+    private inline fun findState(matches: (DesktopRender) -> Boolean): DesktopRender? = synchronized(monitor) {
+        var fallback: DesktopRender? = null
+        for (s in states.values) {
+            if (!matches(s)) continue
+            if (s.owner.isVisible) return@synchronized s
+            if (fallback == null) fallback = s
+        }
+        fallback
+    }
+    private fun byRenderer(renderer: Any) = findState { it.renderer === renderer }
+    private fun byImpl(impl: Any) = findState { it.impl === impl }
+    private fun byGlass(glass: Any) = findState { it.pass?.glass === glass }?.pass?.takeIf { it.glass === glass }
     private fun usableOwner(owner: Any) = abi.desktop.isInstance(owner) && (owner as WallpaperService.Engine).let {
         !it.isPreview && it.wallpaperFlags and FLAG_SYSTEM != 0
     }
@@ -154,7 +170,10 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
         // a(String,int,EngineService) is the verified install path for both initial and replacement services.
         val install = abi.method(abi.engine, "a", String::class.java, Int::class.javaPrimitiveType!!, abi.engineService)
         hook(install, before = { bind(it.thisObject, it.args[2]) }, after = {
-            if (usableOwner(it.thisObject)) bind(it.thisObject)?.let { s -> capture(s, abi.animatorOf(s.renderer)); s.syncOffsets(spanEnabled) }
+            if (!it.hasThrowable()) bind(it.thisObject)?.let { s ->
+                capture(s, abi.animatorOf(s.renderer))
+                s.syncOffsets(spanEnabled, force = true)
+            }
         })
         hook(abi.method(abi.desktop, "b"), after = {
             if (!it.hasThrowable()) bind(it.thisObject, it.result)
@@ -164,6 +183,8 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
         })
         hook(abi.method(abi.engine, "onSurfaceCreated", abi.holderClass), before = {
             bind(it.thisObject)?.let { s -> s.surface(true); s.invalidateFrame() }
+        }, after = {
+            if (!it.hasThrowable()) state(it.thisObject)?.let(::checkType3)
         })
         hook(abi.method(abi.engine, "onSurfaceDestroyed", abi.holderClass), before = {
             state(it.thisObject)?.surface(false)
@@ -172,10 +193,13 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
             synchronized(monitor) { states.remove(it.thisObject) }?.finish()
         })
         hook(abi.method(abi.engine, "onVisibilityChanged", Boolean::class.javaPrimitiveType!!), after = {
-            val s = state(it.thisObject) ?: return@hook
-            if (it.args[0] == true) {
+            if (it.hasThrowable()) return@hook
+            val visible = it.args[0] == true
+            val s = state(it.thisObject) ?: (if (visible) bind(it.thisObject) else null) ?: return@hook
+            if (visible) {
                 capture(s, abi.animatorOf(s.renderer))
                 s.syncOffsets(spanEnabled)
+                checkType3(s)
                 if (!resumeFromLockIfUnlocked(s)) {
                     s.invalidateFrame()
                     s.request()
@@ -184,6 +208,9 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
                 s.cancelUnlockFade()
                 s.scheduleIdleRelease()
             }
+        })
+        hook(abi.updateImage, after = { p ->
+            if (!p.hasThrowable()) byImpl(p.thisObject)?.let(::onImageUpdated)
         })
         hook(abi.offsets, before = { p ->
             val s = state(p.thisObject) ?: bind(p.thisObject) ?: return@hook
@@ -218,7 +245,18 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
     private fun bindPan() {
         val scrollSetting = abi.method(abi.system, "p")
         hook(scrollSetting, before = { if ((panDepth.get() ?: 0) > 0) it.result = false })
-        fun scoped(m: Member, condition: (XC_MethodHook.MethodHookParam) -> Boolean) {
+        abi.setScrollSpan?.let { setter ->
+            runCatching {
+                hook(setter, before = { p ->
+                    val cfg = config
+                    if (canMaintainSpan() && shouldInterceptSpanReset(cfg.enabled, cfg.keepSpan, p.args[0] as? Int)) {
+                        p.result = null
+                    }
+                })
+            }.onFailure { Log.w(TAG, "Wallpaper span setter hook unavailable", it) }
+        }
+        fun scoped(m: Member, after: ((XC_MethodHook.MethodHookParam) -> Unit)? = null,
+                   condition: (XC_MethodHook.MethodHookParam) -> Boolean) {
             val key = "pageblur.pan.${m.declaringClass.name}.${m.name}"
             hook(m, before = {
                 if (condition(it)) {
@@ -230,14 +268,20 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
                     val depth = (panDepth.get() ?: 1) - 1
                     if (depth == 0) panDepth.remove() else panDepth.set(depth)
                 }
+                after?.invoke(it)
             })
         }
         // The desktop factory can also build streaming engines, which call the same renderer factory.
         // Keep animator eligibility separate from the optional crop lock.
         val desktopCtor = abi.impl.getDeclaredConstructor(abi.outer)
-        scopedFlag(abi.method(abi.desktop, "b"), desktopOwnerFactory, condition = {
+        fun ownerFactory(member: Member) = scopedFlag(member, desktopOwnerFactory, condition = {
             usableOwner(it.thisObject) && config.enabled && systemEffect().let { e -> e == 0 || e == 3 }
         })
+        ownerFactory(abi.method(abi.desktop, "b"))
+        listOfNotNull(abi.desktopHandleEffect, abi.desktopHandleUpdate).forEach { method ->
+            runCatching { ownerFactory(method) }
+                .onFailure { Log.w(TAG, "Wallpaper replacement factory hook unavailable: ${method.name}", it) }
+        }
         scopedFlag(desktopCtor, desktopFactory, condition = {
             desktopOwnerFactory.get() == true && it.thisObject.javaClass == abi.impl
         })
@@ -252,26 +296,30 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
             }
         })
         scoped(abi.makeAnimator) { byRenderer(it.thisObject)?.wantPanLock() == true }
-        scoped(abi.method(abi.imageUpdateJob, "run")) {
+        scoped(abi.method(abi.imageUpdateJob, "run"), after = { p ->
+            if (!p.hasThrowable()) abi.jobImpl(p.thisObject)?.let(::byImpl)?.let(::onImageUpdated)
+        }) {
             abi.jobImpl(it.thisObject)?.let(::byImpl)?.wantPanLock() == true
         }
     }
 
-    private fun systemEffect(): Int = application?.let {
-        Settings.Secure.getInt(it.contentResolver, EFFECT, 0)
-    } ?: -1
+    private fun systemEffect(): Int = runCatching {
+        application?.let { Settings.Secure.getInt(it.contentResolver, EFFECT, -1) }
+    }.getOrNull()?.takeIf { it >= 0 } ?: runCatching {
+        abi.getEffect.invoke(null, FLAG_SYSTEM) as? Int ?: -1
+    }.getOrDefault(-1)
 
     private fun capture(s: DesktopRender, animator: Any?) {
-        if (animator == null) return
-        if (!abi.animator.isInstance(animator) || abi.effectType.invoke(animator) != 3) {
+        val glass = animator?.takeIf { abi.animator.isInstance(it) && abi.effectType.invoke(it) == 3 }
+            ?.let(abi::glassOf)
+        if (animator == null || glass == null) {
             if (s.pass != null) {
                 s.pass = null
-                main.post { s.syncOffsets(spanEnabled) }
+                main.post { guarded { s.syncOffsets(spanEnabled) } }
             }
             return
         }
-        val glass = abi.glassOf(animator) ?: return
-        if (s.capture(animator, glass)) main.post { s.syncOffsets(spanEnabled) }
+        if (s.capture(animator, glass)) main.post { guarded { s.syncOffsets(spanEnabled) } }
     }
 
     private fun bindRender() {
@@ -353,16 +401,102 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
         return true
     }
 
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() === main.looper) guarded(block) else main.post { guarded(block) }
+    }
+
+    private fun checkType3(s: DesktopRender) = onMain { healType3IfNeeded(s) }
+
+    private fun healType3IfNeeded(s: DesktopRender): Boolean {
+        if (!config.enabled || s.pass != null || state(s.owner) !== s) return false
+        val now = SystemClock.uptimeMillis()
+        if (!shouldTriggerType3Heal(config.enabled, s.pass != null, systemEffect(),
+                abi.shaderIdOf(FLAG_SYSTEM), now, s.lastType3HealAt) || !s.rebuildCrop()) return false
+        s.lastType3HealAt = now
+        return true
+    }
+
+    private fun onImageUpdated(s: DesktopRender) = onMain {
+        if (state(s.owner) !== s) return@onMain
+        if (!spanEnabled && config.enabled && config.keepSpan) updateSpan()
+        refresh(s, forceOffsets = true)
+        // Native image updates may recreate the animator after the update runnable returns.
+        main.postDelayed({ guarded {
+            if (state(s.owner) === s) {
+                refresh(s, forceOffsets = true)
+                healType3IfNeeded(s)
+            }
+        } }, 350L)
+    }
+
+    private fun refresh(s: DesktopRender, forceOffsets: Boolean) {
+        s.syncOffsets(spanEnabled, force = forceOffsets)
+        capture(s, abi.animatorOf(s.renderer))
+        s.invalidateFrame()
+        s.request()
+    }
+
+    // Before CE is available, defaults can drive rendering but must not undo a saved span opt-out.
+    private fun canMaintainSpan() = canMaintainSpan(userUnlocked, hasLoadedUserConfig)
+
+    private fun readAndRestoreSpan(): Boolean {
+        val cr = application?.contentResolver ?: return false
+        val current = Settings.Secure.getInt(cr, SPAN, 0)
+        val cfg = config
+        var active = current == 1
+        if (canMaintainSpan() && shouldInterceptSpanReset(cfg.enabled, cfg.keepSpan, current)) {
+            // Confirm the setting again before spending an attempt or racing a concurrent writer.
+            val confirmed = Settings.Secure.getInt(cr, SPAN, 0)
+            active = confirmed == 1 || (spanRestoreBudget.tryAcquire(cfg.enabled, cfg.keepSpan, confirmed,
+                SystemClock.elapsedRealtime()) && runCatching { Settings.Secure.putInt(cr, SPAN, 1) }
+                .onFailure { Log.w(TAG, "Could not restore wallpaper span", it) }.getOrDefault(false))
+        }
+        spanEnabled = active
+        return current == 0 && active
+    }
+
+    private fun updateSpan() {
+        val wasEnabled = spanEnabled
+        val restored = readAndRestoreSpan()
+        snapshot().forEach { s -> guarded { s.syncOffsets(spanEnabled, force = restored || spanEnabled != wasEnabled) } }
+    }
+
+    private fun reloadPrefs(reason: String, force: Boolean = false): Boolean {
+        if (hasLoadedUserConfig && !force) return false
+        val next = runCatching {
+            val prefs = if (force) null else sharedPrefs
+            val reader = prefs?.apply { reload() } ?: XSharedPreferences(MODULE, PREFS).also { sharedPrefs = it }
+            val readable = reader.file.canRead()
+            val all = if (readable) reader.all else emptyMap<String, Any>()
+            if (shouldAcceptReloadedPrefs(readable, all.isNotEmpty())) Config.from(all) else null
+        }.onFailure { Log.w(TAG, "Could not reload shared preferences ($reason)", it) }.getOrNull() ?: return false
+        hasLoadedUserConfig = true
+        applyConfigUpdate(config, next, healType3 = true)
+        return true
+    }
+
+    private fun applyConfigUpdate(old: Config, next: Config, healType3: Boolean) {
+        config = next
+        val cropChanged = old.enabled != next.enabled ||
+            (old.enabled && old.lockPan) != (next.enabled && next.lockPan)
+        readAndRestoreSpan()
+        snapshot().forEach { s -> guarded {
+            if (!next.enabled) {
+                s.cancelUnlockFade()
+                s.scheduleIdleRelease()
+            }
+            refresh(s, forceOffsets = true)
+            val healing = healType3 && healType3IfNeeded(s)
+            if (!healing && cropChanged) s.rebuildCrop()
+        } }
+    }
+
     private fun register(context: Context) {
-        if (application != null) return
+        if (registered) return
+        registered = true
         val app = context.applicationContext ?: context
         application = app
         wallpaperUid = android.os.Process.myUid()
-        fun updateSpan() {
-            spanEnabled = Settings.Secure.getInt(app.contentResolver, SPAN, 0) == 1
-            snapshot().forEach { it.syncOffsets(spanEnabled) }
-        }
-        updateSpan()
         app.contentResolver.registerContentObserver(Settings.Secure.getUriFor(SPAN), false, object : ContentObserver(main) {
             override fun onChange(selfChange: Boolean) { guarded { updateSpan() } }
         })
@@ -370,14 +504,30 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
             override fun onReceive(context: Context, intent: Intent) = guarded {
                 val action = intent.action
                 when {
+                    action == Intent.ACTION_USER_UNLOCKED -> {
+                        userUnlocked = true
+                        if (!reloadPrefs("user_unlocked", force = true)) {
+                            readAndRestoreSpan()
+                            snapshot().forEach { s -> guarded {
+                                refresh(s, forceOffsets = true)
+                                healType3IfNeeded(s)
+                            } }
+                        }
+                    }
                     action == Intent.ACTION_SCREEN_OFF -> onLockChanged(true)
-                    action == Intent.ACTION_USER_PRESENT ||
-                        (action == Intent.ACTION_SCREEN_ON && !isKeyguardLocked()) -> onLockChanged(false)
+                    action == Intent.ACTION_USER_PRESENT -> {
+                        userUnlocked = app.getSystemService(UserManager::class.java)?.isUserUnlocked == true
+                        if (userUnlocked && !hasLoadedUserConfig) reloadPrefs("user_present")
+                        if (!spanEnabled && config.enabled && config.keepSpan) updateSpan()
+                        onLockChanged(false)
+                    }
+                    action == Intent.ACTION_SCREEN_ON && !isKeyguardLocked() -> onLockChanged(false)
                     else -> Unit
                 }
             }
         }, IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT); addAction(Intent.ACTION_USER_UNLOCKED)
         }, Context.RECEIVER_EXPORTED)
         app.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) = guarded {
@@ -385,33 +535,28 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
                 // Android attaches package/UID to the broadcast; neither comes from sender extras.
                 if (sentFromUid < 0 || sentFromUid == wallpaperUid) return@guarded
                 when (intent.action) {
-                    ACTION_SETTINGS_CHANGED -> intent.getBundleExtra("config")?.let { bundle ->
-                        val old = config
-                        config = Config.from(bundle)
-                        snapshot().forEach { s ->
-                            if (!config.enabled) {
-                                s.cancelUnlockFade()
-                                s.scheduleIdleRelease()
-                            }
-                            s.syncOffsets(spanEnabled)
-                            if (old.enabled != config.enabled ||
-                                (old.lockPan && old.enabled) != (config.lockPan && config.enabled)) s.rebuildCrop()
-                            s.invalidateFrame()
-                            s.request()
-                        }
+                    ACTION_SETTINGS_CHANGED -> {
+                        val bundle = intent.getBundleExtra("config") ?: return@guarded
+                        val next = Config.from(bundle)
+                        hasLoadedUserConfig = true
+                        applyConfigUpdate(config, next, healType3 = true)
                     }
                     ACTION_PING -> Unit
                     else -> return@guarded
                 }
                 val all = snapshot()
                 val s = all.firstOrNull { it.owner.isVisible && it.pass != null }
-                    ?: all.firstOrNull { it.pass != null } ?: all.firstOrNull()
+                    ?: all.firstOrNull { it.owner.isVisible } ?: all.firstOrNull { it.pass != null } ?: all.firstOrNull()
                 setResult(ACK, null, Bundle().apply {
                     putLong("nonce", intent.getLongExtra("nonce", 0L))
                     putString("engine", s?.let { "DesktopEngine / ${it.impl.javaClass.simpleName}" } ?: "尚无受支持的桌面图片引擎")
                     putBoolean("type3", s?.pass != null)
                     putBoolean("synthetic", s?.syntheticGlass?.invoke() == true)
                     putInt("systemEffect", systemEffect())
+                    putInt("shaderId", abi.shaderIdOf(FLAG_SYSTEM))
+                    putBoolean("span", spanEnabled)
+                    putBoolean("keepSpan", config.keepSpan)
+                    putBoolean("configLoaded", hasLoadedUserConfig)
                     putFloat("page", s?.page ?: Float.NaN)
                     putFloat("radius", s?.pass?.lastFrame?.radius ?: Float.NaN)
                     putBoolean("locked", isLockedNow())
@@ -420,5 +565,7 @@ internal class WallpaperHooks(private val abi: WallpaperAbi) {
                 })
             }
         }, IntentFilter().apply { addAction(ACTION_SETTINGS_CHANGED); addAction(ACTION_PING) }, Context.RECEIVER_EXPORTED)
+        userUnlocked = app.getSystemService(UserManager::class.java)?.isUserUnlocked == true
+        if (!userUnlocked || !reloadPrefs("app_create")) updateSpan()
     }
 }

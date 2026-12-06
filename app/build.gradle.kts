@@ -12,8 +12,8 @@ android {
         applicationId = "com.chiha.hyperos.pageblur"
         minSdk = 34 // Authenticated ordered broadcasts use Android 14 sender identity.
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
     val localKeystore = rootProject.file(".signing/pageblur-local.jks")
     val appSigning = if (localKeystore.exists()) {

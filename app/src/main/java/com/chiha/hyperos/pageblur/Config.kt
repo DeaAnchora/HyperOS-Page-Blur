@@ -37,6 +37,7 @@ data class Config(
     val lockPan: Boolean = true,
     val smoothLight: Boolean = true,
     val debug: Boolean = false,
+    val keepSpan: Boolean = true,
 ) {
     val configuredPages: Int get() = pageBlurStates.length
 
@@ -76,6 +77,7 @@ data class Config(
         "enabled" to enabled, "maxRadius" to maxRadius, "curve" to curve.name,
         "pageBlurStates" to sanitizePages(pageBlurStates), "blurBeyond" to blurBeyond,
         "lockPan" to lockPan, "smoothLight" to smoothLight, "debug" to debug,
+        "keepSpan" to keepSpan,
     )
 
     fun write(prefs: SharedPreferences) = prefs.edit().apply {
@@ -95,10 +97,8 @@ data class Config(
     }
 
     companion object {
-        fun from(prefs: SharedPreferences): Config {
-            val all = prefs.all
-            return decode(all::get, all::containsKey)
-        }
+        fun from(prefs: SharedPreferences): Config = from(prefs.all)
+        internal fun from(values: Map<String, *>) = decode(values::get, values::containsKey)
         @Suppress("DEPRECATION")
         fun from(bundle: Bundle) = decode(bundle::get, bundle::containsKey)
 
@@ -130,6 +130,7 @@ data class Config(
                 lockPan = get("lockPan") as? Boolean ?: true,
                 smoothLight = get("smoothLight") as? Boolean ?: true,
                 debug = get("debug") as? Boolean ?: false,
+                keepSpan = get("keepSpan") as? Boolean ?: true,
             )
         }
     }

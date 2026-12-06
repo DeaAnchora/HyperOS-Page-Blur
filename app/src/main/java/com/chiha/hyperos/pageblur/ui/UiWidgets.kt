@@ -251,19 +251,25 @@ internal class HyperSwitch(
         background = ui.ripple(Color.TRANSPARENT, 20)
         isFocusable = true
         setOnClickListener {
-            checked = !checked
-            animation?.cancel()
-            animation = ValueAnimator.ofFloat(fraction, if (checked) 1f else 0f).apply {
-                duration = 180L
-                interpolator = AccelerateDecelerateInterpolator()
-                addUpdateListener {
-                    fraction = it.animatedValue as Float
-                    invalidate()
-                }
-                start()
-            }
+            setChecked(!checked)
             onChange(checked)
         }
+    }
+
+    fun setChecked(value: Boolean) {
+        if (checked == value) return
+        checked = value
+        animation?.cancel()
+        animation = ValueAnimator.ofFloat(fraction, if (checked) 1f else 0f).apply {
+            duration = 180L
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener {
+                fraction = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+        sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
