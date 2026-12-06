@@ -1,0 +1,17 @@
+.gradle/
+.gradle-home/
+.signing/
+.kotlin/
+.idea/
+**/build/
+local.properties
+_re/
+dist/
+docs/preview.gif
+*.jks
+*.keystore
+*.apk
+*.ap_
+*.iml
+.DS_Store
+Thumbs.db

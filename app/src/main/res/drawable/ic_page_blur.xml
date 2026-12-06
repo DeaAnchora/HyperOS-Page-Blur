@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="48" android:viewportHeight="48">
+    <path android:pathData="M24,2C42,2 46,6 46,24S42,46 24,46S2,42 2,24S6,2 24,2Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="7" android:startY="3" android:endX="42" android:endY="45"
+                android:startColor="#5C8DFF" android:centerColor="#2B6BFF" android:endColor="#1D4ED8" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#36FFFFFF" android:pathData="M7,16C8,8 12,5 24,5C33,5 38,7 41,11C36,8 31,7 24,7C15,7 10,9 7,16Z" />
+    <!-- Clear page: white frame, sharp skyline and fine detail. -->
+    <path android:fillColor="#331238A8" android:pathData="M15,11H24Q29,11 29,16V32Q29,37 24,37H15Q10,37 10,32V16Q10,11 15,11Z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M14,10H23Q27,10 27,14V31Q27,35 23,35H14Q10,35 10,31V14Q10,10 14,10Z" />
+    <path android:fillColor="#DCEAFF" android:pathData="M14.5,16H22.5Q24,16 24,17.5V25Q24,26.5 22.5,26.5H14.5Q13,26.5 13,25V17.5Q13,16 14.5,16Z" />
+    <path android:fillColor="#5C8DFF" android:pathData="M13.5,24L17,20.5L19.25,22.75L21,21L23.5,24Z M21,17.5A1,1 0,1 1,21 19.5A1,1 0,1 1,21 17.5Z" />
+    <path android:pathData="M16,13H21 M14,29.5H20" android:strokeColor="#86A9FC" android:strokeWidth="1" android:strokeLineCap="round" />
+    <!-- Offset frosted page: transmitted blue, layered highlights and soft detail. -->
+    <path android:fillColor="#331238A8" android:pathData="M26,15H34Q40,15 40,21V34Q40,40 34,40H26Q20,40 20,34V21Q20,15 26,15Z" />
+    <path android:pathData="M26,14.5H34Q38.5,14.5 38.5,19V34Q38.5,38.5 34,38.5H26Q21.5,38.5 21.5,34V19Q21.5,14.5 26,14.5Z"
+        android:strokeColor="#BDFFFFFF" android:strokeWidth="0.8">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="22" android:startY="14" android:endX="39" android:endY="39"
+                android:startColor="#F0B8D4FF" android:endColor="#CB8197F8" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#55ECF3FF" android:pathData="M27,21H33Q35.5,21 35.5,23.5V28Q35.5,30.5 33,30.5H27Q24.5,30.5 24.5,28V23.5Q24.5,21 27,21Z" />
+    <path android:pathData="M28,18H32 M27,26H33 M28,33.5H32" android:strokeColor="#A0FFFFFF" android:strokeWidth="1.1" android:strokeLineCap="round" />
+</vector>
