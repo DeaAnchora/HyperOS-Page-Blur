@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **项目迁移通知**：本项目已整合迁移至一体化模块 **[MAGA（DeaAnchora/MAGA）](https://github.com/DeaAnchora/MAGA)**，后续功能更新与问题修复均在新仓库持续维护，本仓库不再单独发版。
+>
+> - **MAGA 最新版下载**：[MAGA Releases](https://github.com/DeaAnchora/MAGA/releases/latest)（`v1.1.0` 已包含桌面分页模糊的手机与平板全部修复、平板桌面增强、小白条优化与通知优先级修复）。
+> - **迁移提醒**：安装 MAGA 前，请先在 LSPosed 中停用或卸载本模块，避免重复 Hook `com.miui.miwallpaper` 引发冲突。
+
 # 桌面分页模糊 · HyperOS Page Blur
 
 一款面向小米 **HyperOS（Android 14+）** 的轻量级 **LSPosed** 模块。它能为普通桌面静态图片壁纸赋予类似主题级、按页面自由定制的**实时高斯模糊与平滑过渡效果**——例如第 1 页保留超清原图壁纸，滑到第 2、3 页图标区时壁纸随手指进度丝滑渐变为柔和毛玻璃，且背景静止不位移、不影响锁屏清晰度。
